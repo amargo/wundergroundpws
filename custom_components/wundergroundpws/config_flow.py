@@ -76,13 +76,13 @@ class WundergrounPWSFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         session = async_create_clientsession(self.hass)
 
         pws_id = user_input[CONF_PWS_ID]
-        api_key = user_input[CONF_API_KEY]
+        api_key = self._api_key
         headers = {
             'Accept-Encoding': 'gzip',
             "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36"
         }
         try:
-            if user_input[CONF_API_KEY] is None or user_input[CONF_API_KEY] == "":
+            if not api_key:
                 errors["base"] = "invalid_api_key"
                 raise InvalidApiKey
 

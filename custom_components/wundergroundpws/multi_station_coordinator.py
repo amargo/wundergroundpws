@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import timedelta
 from typing import Any, Dict, List, Optional
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from asyncio import timeout
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from .base_coordinator import BaseWundergroundPWSCoordinator, MIN_TIME_BETWEEN_UPDATES, _RESOURCECURRENT, _RESOURCEFORECAST, _RESOURCESHARED
 
 from .const import (
@@ -26,6 +28,9 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long an excluded station is skipped before it is probed again
+EXCLUSION_RETRY_INTERVAL = timedelta(minutes=15)
 
 
 class StationHttpError(Exception):
@@ -85,7 +90,8 @@ class MultiStationUpdateCoordinator(BaseWundergroundPWSCoordinator):
         self._station_data = {}  # Store data from each station
         self._active_station = None  # Currently active station
         self._station_failures = {}  # Track consecutive failures per station
-        self._excluded_stations = set()  # Temporarily excluded stations
+        self._excluded_stations: dict[str, float] = {}  # pws_id -> monotonic time of next retry
+        self._last_forecast: dict = {}  # Forecast is geocode based, reused if a fetch fails
         self._max_consecutive_failures = 5  # Exclude after 5 consecutive failures
 
         super().__init__(
@@ -150,8 +156,9 @@ class MultiStationUpdateCoordinator(BaseWundergroundPWSCoordinator):
         
         # Try to fetch data from all stations
         for station in self._stations:
-            # Skip excluded stations
-            if station.pws_id in self._excluded_stations:
+            # Skip excluded stations until their retry time comes
+            retry_at = self._excluded_stations.get(station.pws_id)
+            if retry_at is not None and self._now() < retry_at:
                 _LOGGER.debug(f"Skipping excluded station {station.pws_id}")
                 continue
                 
@@ -161,6 +168,8 @@ class MultiStationUpdateCoordinator(BaseWundergroundPWSCoordinator):
                     successful_stations.append((station, station_data))
                     # Reset failure counter on success
                     self._station_failures[station.pws_id] = 0
+                    if self._excluded_stations.pop(station.pws_id, None) is not None:
+                        _LOGGER.info(f"Station {station.pws_id} is reporting again, exclusion lifted")
                     _LOGGER.debug(f"Successfully fetched data from station {station.pws_id}")
             except Exception as err:
                 # Only increment exclusion counter for HTTP 204 from CURRENT endpoint
@@ -170,8 +179,16 @@ class MultiStationUpdateCoordinator(BaseWundergroundPWSCoordinator):
                     self._station_failures[station.pws_id] = self._station_failures.get(station.pws_id, 0) + 1
                     # Check if station should be excluded
                     if self._station_failures[station.pws_id] >= self._max_consecutive_failures:
-                        self._excluded_stations.add(station.pws_id)
-                        _LOGGER.warning(f"Station {station.pws_id} excluded after {self._max_consecutive_failures} consecutive HTTP 204 responses. Will retry after restart.")
+                        already_excluded = station.pws_id in self._excluded_stations
+                        self._excluded_stations[station.pws_id] = (
+                            self._now() + EXCLUSION_RETRY_INTERVAL.total_seconds()
+                        )
+                        log = _LOGGER.debug if already_excluded else _LOGGER.warning
+                        log(
+                            f"Station {station.pws_id} excluded after {self._station_failures[station.pws_id]} "
+                            f"consecutive HTTP 204 responses. Will retry in "
+                            f"{int(EXCLUSION_RETRY_INTERVAL.total_seconds() // 60)} minutes."
+                        )
                     else:
                         # An offline station answers 204 on every poll; only the exclusion is worth a warning
                         _LOGGER.debug(
@@ -186,8 +203,7 @@ class MultiStationUpdateCoordinator(BaseWundergroundPWSCoordinator):
                 self._station_data.pop(station.pws_id, None)
 
         if not successful_stations:
-            _LOGGER.error("No stations available - all stations failed")
-            return None
+            raise UpdateFailed("No stations available - all stations failed")
 
         # Select the best station (highest priority that's working)
         selected_station, selected_data = successful_stations[0]
@@ -200,10 +216,14 @@ class MultiStationUpdateCoordinator(BaseWundergroundPWSCoordinator):
                 'last_update': self._hass.loop.time()
             }
 
-        _LOGGER.info(f"Using data from station {selected_station.pws_id} ({selected_station.name})")
-        
-        self.data = selected_data
+        _LOGGER.debug(f"Using data from station {selected_station.pws_id} ({selected_station.name})")
+
         return selected_data
+
+    @staticmethod
+    def _now() -> float:
+        """Monotonic clock, separate so tests can control it."""
+        return time.monotonic()
 
     async def _fetch_station_data(self, station: StationConfig, headers: dict) -> Optional[dict]:
         """Fetch data from a single station."""
@@ -235,26 +255,14 @@ class MultiStationUpdateCoordinator(BaseWundergroundPWSCoordinator):
                 if not self._latitude:
                     self._latitude = (result_current[FIELD_OBSERVATIONS][0][FIELD_LATITUDE])
 
-            # Fetch forecast
-            async with timeout(DEFAULT_TIMEOUT):
-                url = self._build_url(_RESOURCEFORECAST, station.pws_id)
-                response = await self._session.get(url, headers=headers)
-                
-                # Check HTTP status first
-                if response.status != 200:
-                    # Forecast HTTP errors should not count toward exclusion
-                    raise StationHttpError(response.status, await response.text(), phase='forecast')
-                
-                result_forecast = await response.json()
-
-                if result_forecast is None:
-                    raise ValueError('NO FORECAST RESULT - API returned null')
-                
-                # Check if forecast data exists
-                if 'daypart' not in result_forecast or not result_forecast['daypart']:
-                    _LOGGER.warning(f"Station {station.pws_id}: No forecast daypart data available")
-                
-                self._check_errors(url, result_forecast)
+            # Fetch forecast. It is geocode based, so a failure must not drop the
+            # station's current observation: fall back to the last good forecast.
+            try:
+                result_forecast = await self._fetch_forecast(station, headers)
+                self._last_forecast = result_forecast
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.warning(f"Forecast fetch failed for {station.pws_id}, using last known forecast: {err}")
+                result_forecast = self._last_forecast
 
             # Combine results
             result = {**result_current, **result_forecast}
@@ -270,6 +278,26 @@ class MultiStationUpdateCoordinator(BaseWundergroundPWSCoordinator):
             except Exception as url_err:
                 _LOGGER.debug(f"Error building URLs for {station.pws_id}: {url_err}")
             raise err
+
+    async def _fetch_forecast(self, station: StationConfig, headers: dict) -> dict:
+        """Fetch the 5 day forecast for the group's location."""
+        async with timeout(DEFAULT_TIMEOUT):
+            url = self._build_url(_RESOURCEFORECAST, station.pws_id)
+            response = await self._session.get(url, headers=headers)
+
+            if response.status != 200:
+                raise StationHttpError(response.status, await response.text(), phase='forecast')
+
+            result_forecast = await response.json()
+
+            if result_forecast is None:
+                raise ValueError('NO FORECAST RESULT - API returned null')
+
+            if 'daypart' not in result_forecast or not result_forecast['daypart']:
+                _LOGGER.warning(f"Station {station.pws_id}: No forecast daypart data available")
+
+            self._check_errors(url, result_forecast)
+            return result_forecast
 
     def _build_url(self, baseurl, station_id):
         """Build URL for API request."""

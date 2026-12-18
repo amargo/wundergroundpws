@@ -1,3 +1,12 @@
+v2.1.5  
+**Multi-station recovery fixes**  
+- Excluded stations are retried every 15 minutes instead of staying excluded until restart; a recovered station is taken back immediately  
+- When no station has data the update fails (`UpdateFailed`): entities become unavailable instead of unknown, setup is retried  
+- A failed forecast request no longer drops the station's current observation; the last good forecast is reused  
+- Single-station config flow no longer fails with KeyError on `api_key`  
+- `reset_excluded_stations` service is removed on unload  
+- Added pytest suite (`tests/`, pytest-homeassistant-custom-component)  
+
 v2.1.2  
 **Station Exclusion Logic** - Multi-station integration now temporarily excludes stations after 5 consecutive failures to reduce error spam  
 - Progressive error logging with failure counter (1/5, 2/5, etc.)  

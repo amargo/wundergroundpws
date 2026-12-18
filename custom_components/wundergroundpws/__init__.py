@@ -177,7 +177,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(entry.entry_id)
         
         # Remove service if this was a multi-station entry
-        if entry.data.get("integration_type") == "multi_station":
+        if entry.data.get(CONF_INTEGRATION_TYPE) == "multi":
             if hass.services.has_service(DOMAIN, "reset_excluded_stations"):
                 hass.services.async_remove(DOMAIN, "reset_excluded_stations")
 

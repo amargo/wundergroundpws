@@ -14,6 +14,7 @@ from asyncio import timeout
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from .base_coordinator import BaseWundergroundPWSCoordinator, MIN_TIME_BETWEEN_UPDATES, _RESOURCECURRENT, _RESOURCEFORECAST, _RESOURCESHARED
 from .const import (
     FIELD_OBSERVATIONS,
@@ -93,6 +94,8 @@ class WundergroundPWSUpdateCoordinator(BaseWundergroundPWSCoordinator):
             async with timeout(DEFAULT_TIMEOUT):
                 url = self._build_url(_RESOURCECURRENT)
                 response = await self._session.get(url, headers=headers)
+                if response.status != 200:
+                    raise ValueError(f'HTTP {response.status} from current observations')
                 result_current = await response.json()
                 if result_current is None:
                     raise ValueError('NO CURRENT RESULT')
@@ -119,9 +122,9 @@ class WundergroundPWSUpdateCoordinator(BaseWundergroundPWSCoordinator):
             return result
 
         except ValueError as err:
-            _LOGGER.error("Check WUnderground API %s", err.args)
+            raise UpdateFailed(f"Check WUnderground API {err}") from err
         except (asyncio.TimeoutError, aiohttp.ClientError) as err:
-            _LOGGER.error("Error fetching WUnderground data: %s", repr(err))
+            raise UpdateFailed(f"Error fetching WUnderground data: {err!r}") from err
         # _LOGGER.debug(f'WUnderground data {self.data}')
 
     def _build_url(self, baseurl):
