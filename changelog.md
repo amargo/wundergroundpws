@@ -1,3 +1,6 @@
+v2.1.6  
+Add `hacs.json`: HACS refuses to install releases without it  
+
 v2.1.5  
 **Multi-station recovery fixes**  
 - Excluded stations are retried every 15 minutes instead of staying excluded until restart; a recovered station is taken back immediately  
